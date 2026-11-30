@@ -1016,12 +1016,212 @@ app.get('/api/admin/classes/:key/progress', auth('admin'), async (req, res) => {
         };
       })
     }));
+    // Самостоятельные задания без темы тоже показываем в отчётах класса как отдельные пункты.
+    const standaloneAssignments = assignments.filter(a => !a.topic && a.type !== 'material');
+    for (const assignment of standaloneAssignments) {
+      const itemId = `assignment:${String(assignment._id)}`;
+      topicRows.push({ id: itemId, title: assignment.title, kind: 'assignment' });
+      for (const row of studentRows) {
+        const sub = submissions.find(x => String(x.student) === row.id && String(x.assignment) === String(assignment._id));
+        const maxScore = Number(assignment.maxScore || assignment.questions?.length || 100);
+        const graded = sub?.status === 'graded' && sub.score !== null;
+        const task = {
+          id: String(assignment._id), title: assignment.title, type: assignment.type,
+          status: !sub ? 'not_started' : graded ? 'graded' : 'submitted',
+          statusLabel: !sub ? 'Не начато' : graded ? 'Проверено' : 'На проверке',
+          done: !!sub, score: sub?.score ?? null, maxScore,
+          percent: graded ? Math.round(Number(sub.score) / maxScore * 100) : null,
+          submittedAt: sub?.submittedAt || null, gradedAt: sub?.gradedAt || null,
+          comment: sub?.comment || '', text: sub?.text || '', fileName: sub?.fileName || '', answers: sub?.answers || []
+        };
+        row.topics.push({ id: itemId, title: assignment.title, completed: sub ? 1 : 0, graded: graded ? 1 : 0, total: 1,
+          status: !sub ? 'not_started' : graded ? 'completed' : 'pending_review',
+          statusLabel: !sub ? 'Не начато' : graded ? 'Проверено' : 'На проверке',
+          score: task.percent, earned: graded ? Number(sub.score) : 0, maximum: graded ? maxScore : 0, assignments: [task] });
+      }
+    }
     res.json({ class: { region, district, locality, schoolType, schoolName, grade }, topics: topicRows, students: studentRows });
   } catch (e) {
     console.error('Class progress error:', e);
     res.status(500).json({ message: 'Не удалось загрузить успеваемость класса.' });
   }
 });
+app.post('/api/admin/classes/:key/report', auth('admin'), async (req, res) => {
+  try {
+    const parts = decodeURIComponent(req.params.key).split('|||');
+    if (parts.length !== 6) return res.status(400).json({ message: 'Некорректный класс.' });
+    const [region, district, locality, schoolType, schoolName, grade] = parts;
+    const { itemId = '', itemType = 'topic', action = 'download' } = req.body || {};
+    const students = await Student.find({ region, district, locality, schoolType, schoolName, grade }).sort({ fullName: 1 }).lean();
+    if (!students.length) return res.status(404).json({ message: 'В этом классе пока нет учеников.' });
+
+    let title = '';
+    let results = [];
+    let questionsForReport = [];
+    let isQuizAssignment = false;
+
+    if (itemType === 'assignment') {
+      const assignment = await Assignment.findOne({ _id: itemId, topic: null }).lean();
+      if (!assignment) return res.status(404).json({ message: 'Задание не найдено.' });
+      title = assignment.title;
+      isQuizAssignment = assignment.type === 'quiz' && Array.isArray(assignment.questions) && assignment.questions.length > 0;
+      questionsForReport = assignment.questions || [];
+      const submissions = await Submission.find({
+        assignment: assignment._id,
+        student: { $in: students.map(s => s._id) }
+      }).sort({ submittedAt: -1 }).lean();
+
+      results = students.map(student => {
+        const sub = submissions.find(x => String(x.student) === String(student._id));
+        const max = isQuizAssignment ? questionsForReport.length : Number(assignment.maxScore || 100);
+        const score = sub?.score === null || sub?.score === undefined ? null : Number(sub.score);
+        const graded = !!sub && sub.status === 'graded' && score !== null;
+        return {
+          student,
+          submission: sub || null,
+          status: !sub ? 'Не приступал' : graded ? 'Завершил' : 'На проверке',
+          score: graded ? score : null,
+          max,
+          percent: graded && max ? Math.round(score / max * 100) : null,
+          submittedAt: sub?.submittedAt || null,
+          comment: sub?.comment || ''
+        };
+      });
+    } else {
+      const topic = await Topic.findById(itemId).lean();
+      if (!topic) return res.status(404).json({ message: 'Тема не найдена.' });
+      title = topic.title;
+      const assignments = await Assignment.find({ topic: topic._id, type: { $ne: 'material' } }).sort({ createdAt: 1 }).lean();
+      const submissions = await Submission.find({ topic: topic._id, student: { $in: students.map(s => s._id) } }).sort({ submittedAt: -1 }).lean();
+      results = students.map(student => {
+        const taskResults = assignments.map(task => {
+          const sub = submissions.find(x => String(x.student) === String(student._id) && String(x.assignment) === String(task._id));
+          const max = Number(task.maxScore || 100);
+          const score = sub?.score === null || sub?.score === undefined ? null : Number(sub.score);
+          const graded = !!sub && sub.status === 'graded' && score !== null;
+          return { title: task.title, status: !sub ? 'Не начато' : graded ? 'Проверено' : 'На проверке', score: graded ? score : null, max, percent: graded && max ? Math.round(score / max * 100) : null, submittedAt: sub?.submittedAt || null, comment: sub?.comment || '' };
+        });
+        const graded = taskResults.filter(x => x.percent !== null);
+        const max = graded.reduce((n, x) => n + x.max, 0);
+        const earned = graded.reduce((n, x) => n + Number(x.score || 0), 0);
+        return { student, status: !taskResults.length ? 'Нет заданий' : taskResults.every(x => x.status === 'Проверено') ? 'Проверено' : taskResults.some(x => x.status !== 'Не начато') ? 'В процессе' : 'Не приступал', score: max ? earned : null, max, percent: max ? Math.round(earned / max * 100) : null, submittedAt: null, taskResults };
+      });
+    }
+
+    const completed = results.filter(r => r.percent !== null);
+    const scores = completed.map(r => r.score);
+    const totalQuestions = isQuizAssignment ? questionsForReport.length : 0;
+    const average = scores.length ? scores.reduce((sum, score) => sum + score, 0) / scores.length : 0;
+    const sortedScores = [...scores].sort((a, b) => a - b);
+    const median = sortedScores.length ? (sortedScores.length % 2 ? sortedScores[(sortedScores.length - 1) / 2] : (sortedScores[sortedScores.length / 2 - 1] + sortedScores[sortedScores.length / 2]) / 2) : 0;
+
+    const children = [
+      new Paragraph({ text: 'ОТЧЁТ ПО РЕЗУЛЬТАТАМ ТЕСТИРОВАНИЯ', heading: HeadingLevel.TITLE, alignment: AlignmentType.CENTER }),
+      new Paragraph({ text: `Задание: ${title}`, heading: HeadingLevel.HEADING_1 }),
+      new Paragraph({ text: `Школа: ${schoolName}. Класс: ${grade}. Населённый пункт: ${locality}. Район: ${district}. Область: ${region}.` }),
+      new Paragraph({ text: `Дата формирования: ${new Date().toLocaleString('ru-RU')}.` }),
+      new Paragraph({ text: '1. Общая информация', heading: HeadingLevel.HEADING_1 }),
+      makeTable(['Показатель', 'Значение'], [
+        ['Всего зарегистрировано учеников', students.length],
+        ['Завершили тестирование', completed.length],
+        ['Не приступали / нет результата', students.length - completed.length],
+        ['Средний балл', isQuizAssignment ? `${average.toFixed(2)} из ${totalQuestions}` : '—'],
+        ['Средний результат', scores.length ? `${(scores.reduce((s, x) => s + x / (isQuizAssignment ? totalQuestions : (results.find(r => r.score === x)?.max || 1)), 0) / scores.length * 100).toFixed(1)}%` : '—'],
+        ['Максимальный результат', scores.length ? `${Math.max(...scores)}${isQuizAssignment ? ` из ${totalQuestions}` : ''}` : '—'],
+        ['Минимальный результат', scores.length ? `${Math.min(...scores)}${isQuizAssignment ? ` из ${totalQuestions}` : ''}` : '—'],
+        ['Медианный результат', scores.length ? `${median}${isQuizAssignment ? ` из ${totalQuestions}` : ''}` : '—']
+      ]),
+      new Paragraph({ text: '2. Сводная таблица результатов учеников', heading: HeadingLevel.HEADING_1 }),
+      makeTable(['№', 'ФИО', 'Школа / класс', 'Баллы', 'Правильно', 'Ошибки', 'Результат', 'Дата отправки'], results.map((r, i) => [
+        i + 1, r.student.fullName, `${r.student.schoolName || schoolName}, ${r.student.grade || grade}`,
+        r.percent === null ? '—' : `${r.score}/${r.max}`,
+        r.percent === null ? '—' : (isQuizAssignment ? r.score : '—'),
+        r.percent === null ? '—' : (isQuizAssignment ? r.max - r.score : '—'),
+        r.percent === null ? r.status : `${r.percent}%`,
+        r.submittedAt ? new Date(r.submittedAt).toLocaleString('ru-RU') : '—'
+      ]))
+    ];
+
+    if (isQuizAssignment) {
+      const questionStats = questionsForReport.map((q, qi) => {
+        const answered = results.filter(r => r.submission?.answers?.some(a => Number(a.questionIndex) === qi));
+        const correct = answered.filter(r => r.submission.answers.find(a => Number(a.questionIndex) === qi)?.isCorrect).length;
+        const text = q.text || `Вопрос ${qi + 1}`;
+        return [qi + 1, text, answered.length, correct, answered.length - correct, answered.length ? `${Math.round(correct / answered.length * 100)}%` : '—'];
+      });
+      children.push(
+        new Paragraph({ text: '3. Статистика по вопросам', heading: HeadingLevel.HEADING_1 }),
+        makeTable(['№', 'Вопрос', 'Ответили', 'Верно', 'Ошибки', 'Верно, %'], questionStats),
+        new Paragraph({ text: '4. Подробные результаты каждого ученика', heading: HeadingLevel.HEADING_1 })
+      );
+
+      for (const [index, result] of results.entries()) {
+        children.push(new Paragraph({
+          text: `${index + 1}. ${result.student.fullName}`,
+          heading: HeadingLevel.HEADING_2,
+          pageBreakBefore: index > 0
+        }));
+        children.push(new Paragraph({
+          text: result.percent === null
+            ? `Статус: ${result.status}. Ответы не представлены.`
+            : `Результат: ${result.score} из ${result.max} (${result.percent}%). Дата: ${result.submittedAt ? new Date(result.submittedAt).toLocaleString('ru-RU') : '—'}`
+        }));
+        if (result.submission) {
+          const detailRows = questionsForReport.map((q, qi) => {
+            const answer = result.submission.answers?.find(a => Number(a.questionIndex) === qi);
+            const options = Array.isArray(q.options) ? q.options : [];
+            const selected = answer && Number.isInteger(Number(answer.answerIndex)) ? Number(answer.answerIndex) : -1;
+            const correctIndex = Number(q.correctIndex);
+            return [
+              qi + 1,
+              q.text || `Вопрос ${qi + 1}`,
+              selected >= 0 ? `${'АБВГД'[selected] || ''}. ${options[selected] || 'Ответ'}` : 'Нет ответа',
+              `${'АБВГД'[correctIndex] || ''}. ${options[correctIndex] || '—'}`,
+              answer?.isCorrect ? 'Верно' : 'Неверно'
+            ];
+          });
+          children.push(makeTable(['№', 'Вопрос', 'Ответ ученика', 'Правильный ответ', 'Результат'], detailRows));
+        }
+      }
+
+      const hardest = [...questionStats].sort((a, b) => {
+        const pa = Number(String(a[5]).replace('%', '')) || 0;
+        const pb = Number(String(b[5]).replace('%', '')) || 0;
+        return pa - pb;
+      }).slice(0, 3);
+      children.push(
+        new Paragraph({ text: '5. Аналитический вывод', heading: HeadingLevel.HEADING_1 }),
+        new Paragraph({ text: `Тестирование завершили ${completed.length} из ${students.length} учеников. Средний результат среди завершивших — ${scores.length ? `${(average / totalQuestions * 100).toFixed(1)}%` : 'нет данных'}. Наибольшие затруднения вызвали вопросы: ${hardest.length ? hardest.map(x => `${x[0]} (${x[5]})`).join(', ') : 'недостаточно ответов для анализа'}. Анализ основан на сохранённых ответах учеников.` })
+      );
+    } else {
+      children.push(
+        new Paragraph({ text: '3. Подробные результаты по заданиям темы', heading: HeadingLevel.HEADING_1 }),
+        ...results.flatMap(r => [
+          new Paragraph({ text: r.student.fullName, heading: HeadingLevel.HEADING_2 }),
+          makeTable(['Задание', 'Статус', 'Баллы', 'Процент', 'Комментарий'], (r.taskResults || []).map(t => [t.title, t.status, t.score === null ? '—' : `${t.score}/${t.max}`, t.percent === null ? '—' : `${t.percent}%`, t.comment || '—']))
+        ])
+      );
+    }
+
+    const doc = new Document({ sections: [{ properties: { page: { margin: { top: 850, right: 700, bottom: 850, left: 700 } } }, children }] });
+    const buffer = await Packer.toBuffer(doc);
+    const filename = `MODO_${title.replace(/[^\p{L}\p{N}_-]+/gu, '_')}_${grade}_report.docx`;
+    if (action === 'email') {
+      const reportRecipient = process.env.ADMIN_EMAIL || process.env.TEACHER_EMAIL;
+      if (!process.env.BREVO_API_KEY || !reportRecipient || !process.env.SMTP_FROM) return res.status(400).json({ message: 'Почта не настроена. Скачайте Word-отчёт.' });
+      const mail = await fetch('https://api.brevo.com/v3/smtp/email', { method: 'POST', headers: { 'api-key': process.env.BREVO_API_KEY, 'Content-Type': 'application/json' }, body: JSON.stringify({ sender: { email: process.env.SMTP_FROM }, to: [{ email: reportRecipient }], subject: `Отчёт МОДО: ${title} — ${grade}`, textContent: `Во вложении подробный отчёт по классу ${grade}.`, attachment: [{ name: filename, content: buffer.toString('base64') }] }) });
+      if (!mail.ok) return res.status(502).json({ message: 'Не удалось отправить письмо через Brevo.' });
+      return res.json({ message: `Отчёт отправлен на ${reportRecipient}.` });
+    }
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document');
+    res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`);
+    res.send(buffer);
+  } catch (e) {
+    console.error('Class item report error:', e);
+    res.status(500).json({ message: 'Не удалось сформировать подробный отчёт по классу.' });
+  }
+});
+
 app.post('/api/admin/topics/:id/report', auth('admin'), async (req, res) => {
   try {
     const { action = 'download', classKey = '' } = req.body || {};

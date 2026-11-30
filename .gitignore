@@ -1,13 +1,12 @@
-node_modules
+node_modules/
+**/node_modules/
 .env
-client/dist
+.env.*
+**/.env
+**/.env.*
+client/dist/
+server/dist/
 .DS_Store
-
-Текстовый документ.txt
-
-client/tsconfig.tsbuildinfo
-Текстовый документ.txt
-
-Текстовый документ.txt
+*.tsbuildinfo
 
 Текстовый документ.txt
